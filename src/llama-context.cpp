@@ -3221,7 +3221,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     // other nodes read the same device copy later (e.g. a looped layer) and can select other experts
-    if (lctx->experts_shared.count(src) > 0) {
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (lctx->experts_shared.count(src) > 0 || ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
