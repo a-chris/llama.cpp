@@ -489,7 +489,8 @@ static bool make_step_ops(const ggml_cgraph * cgraph, int anchor_idx, int node_i
             // they share one binding. step_layout sets the offsets of the entries after the first.
             const bool multi = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
             const size_t n_pos = multi ? 4 : 1;
-            if (row_size == 0 || node->src[0] != x ||
+            // TODO: the generated rope row step does not reproduce mrope/imrope yet
+            if (row_size == 0 || node->src[0] != x || multi ||
                 (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && !multi) || n_dims % 2 != 0 || n_offs % 2 != 0 ||
                 pos->type != GGML_TYPE_I32 || !ready(pos) ||
                 (ff && (ff->type != GGML_TYPE_F32 || !ready(ff)))) {
