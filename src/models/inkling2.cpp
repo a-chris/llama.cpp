@@ -322,9 +322,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
-        }
+        auto mix_input = [&](int j) {
+            return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens,
+                    mixed->nb[1], mixed->nb[2], j*mixed->nb[0])), n_embd, n_tokens);
+        };
+        // SWA layers have one query, shared by Q, K and V; only full-attention layers have three
+        inputs[0] = mix_input(0);
+        inputs[1] = is_swa ? inputs[0] : mix_input(1);
+        inputs[2] = is_swa ? inputs[0] : mix_input(2);
     }
 
     if (messages) {
