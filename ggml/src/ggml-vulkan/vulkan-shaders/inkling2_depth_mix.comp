@@ -40,7 +40,23 @@ void main() {
         acc[r] = 0.0f;
     }
 
-    for (uint32_t i = tid; i < p.n; i += BLOCK_SIZE) {
+    const uint32_t n4 = p.n >> 2u;
+    for (uint32_t i = tid; i < n4; i += BLOCK_SIZE) {
+        const uint32_t off = i << 2u;
+        const vec4 qv = vec4(data_query[qb + off], data_query[qb + off + 1u], data_query[qb + off + 2u], data_query[qb + off + 3u]);
+        [[unroll]] for (uint32_t r = 0u; r < MAX_ROWS; ++r) {
+            if (r < p.B) {
+                const uint32_t so = sb + r * p.stack_s1 + off;
+                const vec4 sv = vec4(data_stack[so], data_stack[so + 1u], data_stack[so + 2u], data_stack[so + 3u]);
+                acc[r] += dot(sv, qv);
+            }
+        }
+        const uint32_t co = cb + off;
+        const vec4 xv = vec4(data_cur[co], data_cur[co + 1u], data_cur[co + 2u], data_cur[co + 3u]);
+        acc[MAX_ROWS]      += dot(xv, qv);
+        acc[MAX_ROWS + 1u] += dot(xv, xv);
+    }
+    for (uint32_t i = (n4 << 2u) + tid; i < p.n; i += BLOCK_SIZE) {
         const float qi = data_query[qb + i];
         [[unroll]] for (uint32_t r = 0u; r < MAX_ROWS; ++r) {
             if (r < p.B) {
