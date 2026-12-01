@@ -1276,3 +1276,12 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         eps, 1.0f, (int32_t)num_partials,
     };
 }
+
+struct vk_op_inkling2_depth_mix_push_constants {
+    uint32_t stack_off, cur_off, query_off, dst_off;
+    uint32_t n, B, Q, T;
+    uint32_t stack_s1, stack_s2, cur_s1, query_s1;
+    uint32_t norm_cur;
+    float eps, scale;
+};
+static_assert(sizeof(vk_op_inkling2_depth_mix_push_constants) <= 128, "depth_mix push constants > 128");
