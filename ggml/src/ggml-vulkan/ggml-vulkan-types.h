@@ -596,6 +596,8 @@ static constexpr std::initializer_list<ggml_op> depth_mix_pattern          { GGM
                                                                              GGML_OP_TRANSPOSE, GGML_OP_CONT,
                                                                              GGML_OP_MUL_MAT };
 
+static constexpr std::initializer_list<ggml_op> l2_norm_scale_pattern      { GGML_OP_L2_NORM, GGML_OP_SCALE };
+
 static constexpr std::initializer_list<ggml_op> topk_qsa_pattern { GGML_OP_GET_ROWS, GGML_OP_PERMUTE,
                                                                    GGML_OP_CONT,     GGML_OP_CPY,
                                                                    GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -977,6 +979,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
+    vk_pipeline pipeline_l2_norm_scale_f32;
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
@@ -1457,6 +1460,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     bool fused_inkling2_depth_mix {};
+    bool fused_l2_norm_scale {};
+    float fused_l2_norm_scale_value {1.0f};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

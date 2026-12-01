@@ -3977,6 +3977,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_back_f32, "rms_norm_back_f32", rms_norm_back_f32_len, rms_norm_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_l2_norm_f32, "l2_norm_f32", l2_norm_f32_len, l2_norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_l2_norm_scale_f32, "l2_norm_scale_f32", l2_norm_scale_f32_len, l2_norm_scale_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_32, "cpy_32", cpy_32_len, cpy_32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_f16, "cpy_f32_f16", cpy_f32_f16_len, cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -10928,7 +10929,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_L2_NORM:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_l2_norm_f32;
+            return ctx->fused_l2_norm_scale ? ctx->device->pipeline_l2_norm_scale_f32 : ctx->device->pipeline_l2_norm_f32;
         }
         return nullptr;
     case GGML_OP_UNARY:
@@ -13246,6 +13247,7 @@ void ggml_vk_l2_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     const float * op_params = (const float *)dst->op_params;
     vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst);
     p.param1 = op_params[0];
+    p.param2 = ctx->fused_l2_norm_scale ? ctx->fused_l2_norm_scale_value : 1.0f;
     ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_L2_NORM, std::move(p));
 }
 
@@ -14809,7 +14811,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_L2_NORM:
-        ggml_vk_l2_norm(ctx, compute_ctx, src0, node);
+        ggml_vk_l2_norm(ctx, compute_ctx, src0,
+            ctx->fused_l2_norm_scale ? cgraph->nodes[node_idx + ctx->num_additional_fused_ops] : node);
 
         break;
     case GGML_OP_UNARY:
@@ -17132,6 +17135,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_inkling2_depth_mix = false;
+        ctx->fused_l2_norm_scale = false;
+        ctx->fused_l2_norm_scale_value = 1.0f;
         const char *fusion_string {};
         ctx->epilogue = nullptr;
         const bool fused_depth_mix = !ctx->device->disable_fusion &&
@@ -17230,6 +17235,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
                 fusion_string = "RMS_NORM_VIEW_SET_ROWS";
                 std::fill_n(op_srcs_fused_elementwise, 3, false);
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_L2_NORM, GGML_OP_SCALE }) &&
+                       ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f) {
+                // the norm applies the scale (not a bias)
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_l2_norm_scale = true;
+                ctx->fused_l2_norm_scale_value = ggml_get_op_params_f32(cgraph->nodes[i + 1], 0);
+                fusion_string = "L2_NORM_SCALE";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }) &&
                        ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f) {
                 // the norm applies the scale (not a bias)
@@ -17403,6 +17417,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_inkling2_depth_mix = false;
+                ctx->fused_l2_norm_scale = false;
+                ctx->fused_l2_norm_scale_value = 1.0f;
                 fusion_string = nullptr;
             }
         }
@@ -17459,6 +17475,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->epilogue = nullptr;
         ctx->fused_ops_write_mask = 0;
         ctx->fused_inkling2_depth_mix = false;
+        ctx->fused_l2_norm_scale = false;
+        ctx->fused_l2_norm_scale_value = 1.0f;
     }
 
     ctx->last_total_flops = total_flops;
@@ -17655,6 +17673,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     // breaks the fused dispatch in ggml_vk_build_graph.
     std::vector<int> depth_mix_len(graph->n_nodes, 0);
     std::vector<bool> in_depth_mix(graph->n_nodes, false);
+    std::vector<int> l2_norm_scale_len(graph->n_nodes, 0);
+    std::vector<bool> in_l2_norm_scale(graph->n_nodes, false);
     if (!ctx->device->disable_fusion) {
         for (int idx = 0; idx + (int) depth_mix_pattern.size() <= graph->n_nodes; ++idx) {
             if (!ggml_vk_match_ops(graph, idx, depth_mix_pattern)) {
@@ -17665,6 +17685,14 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 in_depth_mix[idx + k] = true;
             }
             idx += depth_mix_len[idx] - 1;
+        }
+        for (int idx = 0; idx + 2 <= graph->n_nodes; ++idx) {
+            if (!ggml_vk_match_ops(graph, idx, l2_norm_scale_pattern)) {
+                continue;
+            }
+            l2_norm_scale_len[idx] = 2;
+            in_l2_norm_scale[idx] = in_l2_norm_scale[idx + 1] = true;
+            idx += 1;
         }
     }
 
@@ -17753,6 +17781,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (all_unused) {
                 add_pattern_alloc_deps(depth_mix_pattern, first_unused + depth_mix_len[first_unused] - 1);
                 if (keep_pattern(depth_mix_pattern)) {
+                    continue;
+                }
+            }
+        }
+
+        if (l2_norm_scale_len[first_unused] > 0) {
+            bool all_unused = !used[first_unused] && !used[first_unused + 1];
+            if (all_unused) {
+                add_pattern_alloc_deps(l2_norm_scale_pattern, first_unused + 1);
+                if (keep_pattern(l2_norm_scale_pattern)) {
                     continue;
                 }
             }
@@ -17962,7 +18000,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (is_empty(graph->nodes[j])) {
                 continue;
             }
-            if (in_depth_mix[j]) {
+            if (in_depth_mix[j] || in_l2_norm_scale[j]) {
                 continue;
             }
             // Protect every interior QSA node (not just the start): the mask branch is
@@ -18141,7 +18179,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // Skip this if it would break a fusion optimization (don't split up add->rms_norm or add->add).
         if (graph->nodes[current_set.back()]->op != GGML_OP_ADD) {
             for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-                if (used[j] || in_depth_mix[j]) {
+                if (used[j] || in_depth_mix[j] || in_l2_norm_scale[j]) {
                     continue;
                 }
                 if (!is_empty(graph->nodes[j])) {
