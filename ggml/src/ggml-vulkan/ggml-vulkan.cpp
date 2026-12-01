@@ -4402,7 +4402,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32, "inkling2_depth_mix_f32", inkling2_depth_mix_f32_len, inkling2_depth_mix_f32_data, "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants), {1, 1, 1}, {}, 1);
+    if (device->subgroup_arithmetic && device->subgroup_size >= 4 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 1024) {
+        ggml_vk_create_pipeline(device, device->pipeline_inkling2_depth_mix_f32, "inkling2_depth_mix_f32", inkling2_depth_mix_f32_len, inkling2_depth_mix_f32_data, "main", 4, sizeof(vk_op_inkling2_depth_mix_push_constants), {1, 1, 1}, {}, 1);
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_pool1d_f32, "pool1d_f32", pool1d_f32_len, pool1d_f32_data, "main", 2, sizeof(vk_op_pool1d_push_constants), {1, 1, 1}, {512}, 1);
     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
@@ -17538,89 +17542,38 @@ static bool ggml_vk_inkling2_check_ranges(const ggml_cgraph * cgraph, int i, int
     return true;
 }
 
-// [RMS_NORM] -> CONCAT(axis 1) -> MUL_MAT -> {SOFT_MAX, TRANSPOSE} -> CONT -> MUL_MAT
+// [RMS_NORM] -> CONCAT(axis 1) -> MUL_MAT -> SOFT_MAX -> TRANSPOSE -> CONT -> MUL_MAT
 // Decode only (T == 1): the scalar bank kernel wins there, while prefill keeps the matmul path.
-// The graph optimizer may schedule TRANSPOSE before SOFT_MAX and insert zero-compute VIEWs,
-// so match the dependency graph rather than a fixed node order.
+// The optimizer keeps this exact chain contiguous; requiring the exact ops also lets
+// ggml_can_fuse_subgraph verify that every intermediate has no consumer outside the window.
 static bool ggml_vk_try_fuse_inkling2_depth_mix(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, const char *& fusion_string) {
+    if (!ctx->device->pipeline_inkling2_depth_mix_f32) return false;
     const ggml_tensor * node = cgraph->nodes[i];
     if (node->op != GGML_OP_RMS_NORM) return false;
-    auto next_node = [&](int & k) -> const ggml_tensor * {
-        while (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_VIEW) ++k;
-        return k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
-    };
-    auto skip_view = [&](int k) -> int {
-        while (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_VIEW) ++k;
-        return k;
-    };
 
-    int j = skip_view(i + 1);
-    if (j >= cgraph->n_nodes) return false;
-    const ggml_tensor * cc = cgraph->nodes[j];
-    if (cc->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cc, 0) != 1 || cc->src[1] != node) return false;
-
-    int k1 = skip_view(j + 1);
-    const ggml_tensor * mm1 = next_node(k1);
-    if (!mm1 || mm1->op != GGML_OP_MUL_MAT || mm1->src[0] != cc) return false;
-    const int mm1_idx = k1;
-
-    int a = skip_view(mm1_idx + 1);
-    const ggml_tensor * n1 = next_node(a);
-    if (!n1) return false;
-    const ggml_tensor * sm = nullptr;
-    const ggml_tensor * tr = nullptr;
-    int sm_idx = -1, tr_idx = -1;
-    if (n1->op == GGML_OP_SOFT_MAX) {
-        sm = n1; sm_idx = a;
-        int b = skip_view(a + 1);
-        tr = next_node(b);
-        if (!tr || tr->op != GGML_OP_TRANSPOSE) return false;
-        tr_idx = b;
-    } else if (n1->op == GGML_OP_TRANSPOSE) {
-        tr = n1; tr_idx = a;
-        int b = skip_view(a + 1);
-        sm = next_node(b);
-        if (!sm || sm->op != GGML_OP_SOFT_MAX) return false;
-        sm_idx = b;
-    } else {
-        return false;
-    }
-    if (sm->src[0] != mm1 || sm->src[1] || sm->src[2] || ggml_get_op_params_f32(sm, 1) != 0.0f ||
-        tr->src[0] != cc) {
+    const int n = (int) depth_mix_pattern.size();
+    const int out = i + n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, depth_mix_pattern, { out })) {
         return false;
     }
 
-    const int after = std::max(sm_idx, tr_idx);
-    int c = skip_view(after + 1);
-    const ggml_tensor * ct = next_node(c);
-    if (!ct || ct->op != GGML_OP_CONT || ct->src[0] != tr) return false;
-    const int ct_idx = c;
-    int d = skip_view(ct_idx + 1);
-    const ggml_tensor * mm2 = next_node(d);
-    if (!mm2 || mm2->op != GGML_OP_MUL_MAT || mm2->src[0] != sm || mm2->src[1] != ct) return false;
-    const int out = d;
+    const ggml_tensor * cc  = cgraph->nodes[i + 1];
+    const ggml_tensor * mm1 = cgraph->nodes[i + 2];
+    const ggml_tensor * sm  = cgraph->nodes[i + 3];
+    const ggml_tensor * tr  = cgraph->nodes[i + 4];
+    const ggml_tensor * ct  = cgraph->nodes[i + 5];
+    const ggml_tensor * mm2 = cgraph->nodes[i + 6];
 
-    if (out <= i) return false;
-    int count[7] = {0};
-    for (int t = i; t <= out; ++t) {
-        switch (cgraph->nodes[t]->op) {
-            case GGML_OP_RMS_NORM:  count[0]++; break;
-            case GGML_OP_CONCAT:    count[1]++; break;
-            case GGML_OP_MUL_MAT:   count[2]++; break;
-            case GGML_OP_SOFT_MAX:  count[3]++; break;
-            case GGML_OP_TRANSPOSE: count[4]++; break;
-            case GGML_OP_CONT:      count[5]++; break;
-            case GGML_OP_VIEW:      break;
-            default: return false;
-        }
-    }
-    if (count[0] != 1 || count[1] != 1 || count[2] != 2 || count[3] != 1 || count[4] != 1 || count[5] != 1) {
-        return false;
-    }
-
-    const ggml_tensor * cur   = node->src[0];
     const ggml_tensor * stack = cc->src[0];
+    const ggml_tensor * cur   = node->src[0];
     const ggml_tensor * query = mm1->src[1];
+
+    if (mm1->src[0] != cc || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
+        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr ||
+        mm2->src[0] != sm || mm2->src[1] != ct) {
+        return false;
+    }
+
     const int64_t ne = cur->ne[0];
     const int64_t T  = cur->ne[2];
     const int64_t B  = stack->ne[1];
@@ -17630,16 +17583,16 @@ static bool ggml_vk_try_fuse_inkling2_depth_mix(ggml_backend_vk_context * ctx, c
     }
     if (T != 1 || cur->ne[1] != 1 || cur->ne[3] != 1 || cur->nb[0] != sizeof(float) ||
         !ggml_is_contiguous(stack) || stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 ||
-        B < 1 || B > 4 ||
+        B < 1 || B > 4 || // must match MAX_ROWS in inkling2_depth_mix.comp
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 ||
         mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2) || Q > 65535) {
         return false;
     }
 
-    if (!ggml_vk_inkling2_check_ranges(cgraph, i, out - i + 1, &out, 1)) {
+    if (!ggml_vk_inkling2_check_ranges(cgraph, i, n, &out, 1)) {
         return false;
     }
-    ctx->num_additional_fused_ops = out - i;
+    ctx->num_additional_fused_ops = n - 1;
     ctx->fused_inkling2_depth_mix = true;
     fusion_string = "INKLING2_DEPTH_MIX";
     return true;
