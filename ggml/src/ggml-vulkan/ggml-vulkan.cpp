@@ -17630,7 +17630,7 @@ static bool ggml_vk_try_fuse_inkling2_depth_mix(ggml_backend_vk_context * ctx, c
     }
     if (T != 1 || cur->ne[1] != 1 || cur->ne[3] != 1 || cur->nb[0] != sizeof(float) ||
         !ggml_is_contiguous(stack) || stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 ||
-        B < 1 || B > 16 ||
+        B < 1 || B > 4 ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 ||
         mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2) || Q > 65535) {
         return false;
