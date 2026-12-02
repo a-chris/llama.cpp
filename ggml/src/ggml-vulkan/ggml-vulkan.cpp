@@ -17931,6 +17931,8 @@ static bool ggml_vk_try_fuse_inkling2_depth_mix(ggml_backend_vk_context * ctx, c
     ctx->fused_inkling2_depth_mix = true;
     fusion_string = "INKLING2_DEPTH_MIX";
     return true;
+}
+
 static int ggml_vk_inkling2_short_conv_match_len_opt(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node = cgraph->nodes[i];
     if (node->op != GGML_OP_CONCAT || ggml_get_op_params_i32(node, 0) != 0 || i + 8 > cgraph->n_nodes) {
@@ -18048,6 +18050,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     std::vector<bool> in_depth_mix(graph->n_nodes, false);
     std::vector<int> l2_norm_scale_len(graph->n_nodes, 0);
     std::vector<bool> in_l2_norm_scale(graph->n_nodes, false);
+    // Inkling 2 short-conv chain: same idea, the matcher walks the chain itself.
+    std::vector<int> short_conv_len(graph->n_nodes, 0);
+    std::vector<bool> in_short_conv(graph->n_nodes, false);
     if (!ctx->device->disable_fusion) {
         for (int idx = 0; idx + (int) depth_mix_pattern.size() <= graph->n_nodes; ++idx) {
             if (!ggml_vk_match_ops(graph, idx, depth_mix_pattern)) {
@@ -18421,7 +18426,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 return false;
             };
             if (in_short_conv[j] ||
-            if (match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
+                match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_EARLY_SOFTMAX_NORM), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SIGMOID_NORM_BIAS), j) ||
                 match_pattern(ggml_vk_topk_moe_norm_pattern(graph, j, TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS), j) ||
                 match_pattern(topk_moe_early_softmax, j) ||
