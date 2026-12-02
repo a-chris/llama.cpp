@@ -240,16 +240,37 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
         dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
 
-        for (int64_t lag = 0; lag < n_conv; ++lag) {
-            ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
-            ggml_tensor * window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
+        if (n_seq_tokens == 1) {
+            // one token per sequence: the window is a single row of x, so a strided view is enough
+            // and the transpose and cont of the general path (one dispatch per lag) are not needed.
+            // this relies on x being laid out per sequence (stride x->nb[2]) and n_tokens == n_seqs
+            const int64_t n_channels_head = n_channels/n_heads;
 
-            window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
-            window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, n_tokens);
+            for (int64_t lag = 0; lag < n_conv; ++lag) {
+                ggml_tensor * window = ggml_view_4d(ctx0, x, 1, n_channels_head, n_heads, n_seqs,
+                        x->nb[1], n_channels_head*x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
+                ggml_tensor * tap    = ggml_view_4d(ctx0, dynamic, 1, 1, n_heads, n_seqs,
+                        dynamic->nb[1], dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
 
-            ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);
+                // the mul result is [1, n_channels_head, n_heads, n_seqs], dense, so its flat order is
+                // already [n_channels, n_tokens]
+                ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);
 
-            out = ggml_add(ctx0, out, term);
+                out = ggml_add(ctx0, out, term);
+            }
+        } else {
+            for (int64_t lag = 0; lag < n_conv; ++lag) {
+                ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
+                ggml_tensor * window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
+
+                window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
+                window = ggml_reshape_3d(ctx0, window, n_channels/n_heads, n_heads, n_tokens);
+
+                ggml_tensor * term = ggml_reshape_2d(ctx0, ggml_mul(ctx0, window, tap), n_channels, n_tokens);
+
+                out = ggml_add(ctx0, out, term);
+
+            }
         }
     }
 
