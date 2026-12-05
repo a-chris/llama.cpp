@@ -2293,6 +2293,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // Speculation trades batch latency for fewer steps. With several sequences decoding
+        // together the target already has enough tokens per dispatch, and drafting multiplies
+        // the verify batch, so plain batched decode is faster. Resume drafting when one is left.
+        if (n_drafting > 1) {
+            for (auto & dp : dparams) {
+                if (dp.drafting) {
+                    dp.result->clear();
+                }
+            }
+            return;
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
