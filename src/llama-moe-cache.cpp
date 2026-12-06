@@ -745,6 +745,7 @@ struct llama_moe_cache::impl {
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        int32_t phys_il = -1;               // canonical physical layer index (deduplicates looped virtual layers)
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
@@ -825,6 +826,15 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
+        // the virtual layers of a looped model (e.g. inkling2_loop) share the expert tensors of their physical layer
+        struct physical_owner {
+            int32_t il;
+            int32_t id;
+            std::vector<ggml_tensor *> experts;
+            std::vector<llama_moe_cache_scales> scales;
+        };
+        std::unordered_map<const ggml_tensor *, std::vector<physical_owner>> phys_owners;
+
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
@@ -854,6 +864,19 @@ struct llama_moe_cache::impl {
                 continue;
             }
             const int32_t id = (int32_t) (it_dev - devices.begin());
+
+            // a virtual layer whose physical layer is already cached gets no bank of its own
+            auto & owners = phys_owners[experts[0]];
+            const auto it_owner = std::find_if(owners.begin(), owners.end(), [&](const physical_owner & owner) {
+                return owner.id == id && owner.experts == experts && owner.scales == scales;
+            });
+            if (it_owner != owners.end()) {
+                layers[il].phys_il = it_owner->il;
+                continue;
+            }
+            owners.push_back({ (int32_t) il, id, experts, scales });
+            layers[il].phys_il = (int32_t) il;
+
             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows; });
             if (it == groups.end()) {
                 groups.emplace_back();
@@ -1095,6 +1118,16 @@ struct llama_moe_cache::impl {
                         g.lru.slot_map[il] = slots;
                     }
                 }
+                // the virtual loop layers read and write the slot map of their physical layer
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    const int32_t pil = layers[il].phys_il;
+                    if (pil >= 0 && pil != (int32_t) il && layers[pil].ig >= 0) {
+                        layers[il].ig           = layers[pil].ig;
+                        layers[il].slot_map     = layers[pil].slot_map;
+                        layers[il].slot_map_cpu = layers[pil].slot_map_cpu;
+                        layers[il].cpu_map      = layers[pil].cpu_map;
+                    }
+                }
             }
         }
 
@@ -1275,7 +1308,8 @@ struct llama_moe_cache::impl {
         }
 
         // large batches only read the cache, so the experts used in generation stay in it
-        const int32_t * slots = g.lru.slot_map[b.il];
+        const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
+        const int32_t * slots = g.lru.slot_map[pil];
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
         }
@@ -1353,8 +1387,9 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
+        const int32_t pil = layers[il].phys_il >= 0 ? layers[il].phys_il : il;
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
