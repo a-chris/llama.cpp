@@ -19107,15 +19107,30 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
                     return false;
                 }
+                // The FA shaders index mask/sinks/bias buffers from element 0, so they need aligned offsets.
+                auto fa_tensor_misaligned = [&](const ggml_tensor * t) {
+                    size_t off = (size_t)(vk_tensor_offset(t) + t->view_offs);
+                    if (device->uma) {
+                        vk_buffer buf = nullptr;
+                        size_t host_off = 0;
+                        ggml_vk_host_get(device, t->data, buf, host_off);
+                        if (buf) {
+                            off = host_off;
+                        }
+                    }
+                    const size_t desc = ggml_vk_descriptor_offset(
+                        off, device->properties.limits.minStorageBufferOffsetAlignment, ggml_type_size(t->type));
+                    return off != desc;
+                };
                 if (op->src[1]->ne[1] == 0 || (op->src[5] && op->src[5]->ne[0] == 0)) {
                     return false;
                 }
                 for (const ggml_tensor * t : op->src) {
-                    if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                    if (t && fa_tensor_misaligned(t)) {
                         return false;
                     }
                 }
-                if ((vk_tensor_offset(op) + op->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                if (fa_tensor_misaligned(op)) {
                     return false;
                 }
                 if (ggml_flash_attn_ext_bias_is_indexed(op) &&
