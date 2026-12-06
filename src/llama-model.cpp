@@ -577,7 +577,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
-            il = std::stoull(tensor_name.substr(layer_index_start + 2));
+            il = ud->model->layer_phys(std::stoull(tensor_name.substr(layer_index_start + 2)));
             prefix = "blk." + std::to_string(il) + ".";
             rotation = get_il_eff_kv(il) % ud->n_devices;
         } else {
@@ -746,7 +746,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            if (is_dsv4 || is_inkling2) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
@@ -763,6 +763,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (is_inkling2 && std::regex_match(tensor_name, pattern_r_cache)) {
+            // the convolution state holds the K, V, attn-out and FFN-out histories, one n_conv-1 block per channel
+            GGML_ASSERT(tensor->ne[axis] == hparams.n_embd_r());
+            const int64_t n_conv = hparams.n_shortconv_l_cache - 1;
+            const int64_t n_kv   = hparams.n_embd_k_gqa(il);
+            const int64_t n_s    = 2*n_kv + 2*hparams.n_embd;
+            std::vector<std::pair<int64_t, uint32_t>> seg = {
+                { n_kv*n_conv, 1 }, { n_kv*n_conv, 1 }, { hparams.n_embd*n_conv, 1 }, { hparams.n_embd*n_conv, 1 },
+            };
+            // the state is sized for the widest layer, the tail of the narrow layers is unused
+            if (tensor->ne[axis] > n_s*n_conv) {
+                seg.emplace_back(tensor->ne[axis] - n_s*n_conv, 1);
+            }
+            GGML_ASSERT(n_s*n_conv == tensor->ne[axis] || tensor->ne[axis] - n_s*n_conv > 0);
+            return seg;
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -983,7 +999,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
             const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
-            if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
+            if (std::regex_match(tensor_name, pattern_attn_gate_bias) || std::regex_match(tensor_name, pattern_attn_head)) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_head};
             }
@@ -1050,7 +1066,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return {hparams.n_relative * granularity_head};
             }
             if (is_inkling2 && std::regex_match(tensor_name, pattern_r_cache)) {
-                return {granularity_kv * (hparams.n_shortconv_l_cache - 1)};
+                // K and V follow the cache split, the attn and FFN histories follow the residual stream
+                const int64_t n_conv = hparams.n_shortconv_l_cache - 1;
+                std::vector<int64_t> granularity(segments.size(), n_conv);
+                granularity[0] = granularity_kv * n_conv;
+                granularity[1] = granularity_v  * n_conv;
+                return granularity;
             }
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
